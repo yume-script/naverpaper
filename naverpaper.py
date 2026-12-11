@@ -142,6 +142,8 @@ def load_config(path):
         "pincrux_diagnostic": _to_bool(cfg.get("pincrux_diagnostic"), True),
         "pincrux_click": _to_bool(cfg.get("pincrux_click"), True),
         "pincrux_wait_seconds": max(0, _to_int(cfg.get("pincrux_wait_seconds"), 5)),
+        # 쇼핑라이브(nsl.pincrux.com) 링크 처리 여부. 자동 브라우저 방문은 적립이 인정되지 않는 경우가 많아 기본은 건너뜀
+        "pincrux_live_enabled": _to_bool(cfg.get("pincrux_live_enabled"), False),
         "stall_alert_minutes": max(0, _to_int(cfg.get("stall_alert_minutes"), 15)),
         "max_run_minutes": max(0, _to_int(cfg.get("max_run_minutes"), 60)),
     }
@@ -315,9 +317,17 @@ def apply_engine_settings(np, cfg):
     configure = getattr(np, "configure_pincrux", None)
     if configure is None:
         return
-    configure(click=cfg.get("pincrux_click", True), wait_seconds=cfg.get("pincrux_wait_seconds", 5), diagnostic=cfg.get("pincrux_diagnostic", True))
+    live_enabled = cfg.get("pincrux_live_enabled", False)
+    kwargs = {"click": cfg.get("pincrux_click", True), "wait_seconds": cfg.get("pincrux_wait_seconds", 5), "diagnostic": cfg.get("pincrux_diagnostic", True)}
+    try:
+        configure(live_enabled=live_enabled, **kwargs)
+    except TypeError:  # live_enabled 를 모르는 예전 엔진
+        configure(**kwargs)
+    if not live_enabled:
+        logger.info("쇼핑라이브 설정: 건너뜀 (pincrux_live_enabled=false)")
+        return
     wait = cfg.get("pincrux_wait_seconds", 5)
-    logger.info("쇼핑라이브 설정: 마우스 클릭=%s, 대기=%s", "켬" if cfg.get("pincrux_click", True) else "끔", f"{wait}초(요구 시간이 더 길면 그 시간)" if wait else "요구 시간+3초")
+    logger.info("쇼핑라이브 설정: 처리함, 마우스 클릭=%s, 대기=%s", "켬" if cfg.get("pincrux_click", True) else "끔", f"{wait}초(요구 시간이 더 길면 그 시간)" if wait else "요구 시간+3초")
 
 
 def seed_cookies(np, cfg, accounts_cfg):
@@ -1009,6 +1019,24 @@ def balance_notes(result, cfg):
     return notes
 
 
+def pincrux_notes(result, cfg):
+    """쇼핑라이브 적립 미확인 / 건너뜀 안내 문구 목록."""
+    notes = []
+    for ar in getattr(result, "account_results", []) or []:
+        uid = getattr(ar, "user_id", "")
+        name = _mask_id(uid) if cfg.get("discord_mask_ids", True) else uid
+        unconfirmed = int(getattr(ar, "unconfirmed_url_count", 0) or 0)
+        skipped = int(getattr(ar, "pincrux_skipped_count", 0) or 0)
+        if unconfirmed:
+            notes.append(
+                f"[참고] **{name}** 쇼핑라이브 {unconfirmed}건은 방문했지만 적립 완료가 확인되지 않았습니다. "
+                "계속되면 config.json 의 pincrux_live_enabled 를 false 로 두어 건너뛰세요."
+            )
+        if skipped:
+            notes.append(f"[참고] **{name}** 쇼핑라이브 {skipped}건을 건너뛰었습니다 (pincrux_live_enabled=false).")
+    return notes
+
+
 def notify_run(cfg, result, db_path):
     url = cfg["discord_webhook_url"]
     if not url:
@@ -1024,7 +1052,7 @@ def notify_run(cfg, result, db_path):
     run_points = {uid: 0 for uid in account_ids}
     for ar in getattr(result, "account_results", []) or []:
         run_points[getattr(ar, "user_id", "")] = int(getattr(ar, "estimated_points", 0) or 0)
-    notes = [f"[경고] **{n}** {t}" for n, t in problems] + [f"[알림] **{n}** {t}" for n, t in recovered] + unreliable
+    notes = [f"[경고] **{n}** {t}" for n, t in problems] + [f"[알림] **{n}** {t}" for n, t in recovered] + unreliable + pincrux_notes(result, cfg)
     title = "네이버 폐지줍기 - 계정 확인 필요" if problems else "네이버 폐지줍기 결과"
     run_used = {uid: 0 for uid in account_ids}
     for ar in getattr(result, "account_results", []) or []:
@@ -1120,10 +1148,12 @@ def cmd_run(np, cfg, args):
         )
         for ar in getattr(result, "account_results", []) or []:
             logger.info(
-                "  계정 %s 건너뜀=%s 방문=%s 적립=+%s",
+                "  계정 %s 건너뜀=%s 방문=%s (적립 미확인 %s, 쇼핑라이브 건너뜀 %s) 적립=+%s",
                 getattr(ar, "user_id", ""),
                 getattr(ar, "skipped_url_count", 0),
                 getattr(ar, "visited_url_count", 0),
+                getattr(ar, "unconfirmed_url_count", 0),
+                getattr(ar, "pincrux_skipped_count", 0),
                 getattr(ar, "estimated_points", 0),
             )
         logger.info("이번 실행 적립: +%s", _fmt_point(result.estimated_points))

@@ -156,6 +156,8 @@ def _summarize(result, cfg):
                 "balance_unreliable": bool(getattr(ar, "balance_unreliable", False)),
                 "login_error": _scrub(getattr(ar, "login_error", "") or "", cfg)[:200],
                 "pay_terms_required": bool(getattr(ar, "pay_terms_required", False)),
+                "unconfirmed_urls": int(getattr(ar, "unconfirmed_url_count", 0) or 0),
+                "pincrux_skipped": int(getattr(ar, "pincrux_skipped_count", 0) or 0),
             }
         )
     return {
@@ -166,6 +168,8 @@ def _summarize(result, cfg):
         "visited_urls": int(getattr(result, "visited_url_count", 0) or 0),
         "earned_points": int(getattr(result, "estimated_points", 0) or 0),
         "used_points": sum(a["used_points"] for a in accounts),
+        "unconfirmed_urls": sum(a["unconfirmed_urls"] for a in accounts),
+        "pincrux_skipped": sum(a["pincrux_skipped"] for a in accounts),
         "accounts": accounts,
     }
 

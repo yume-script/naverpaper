@@ -33,6 +33,7 @@
   "browser_channel": "",
   "browser_headless": true,
   "browser_args": [],
+  "pincrux_live_enabled": false,
   "pincrux_diagnostic": true,
   "pincrux_click": true,
   "pincrux_wait_seconds": 5,

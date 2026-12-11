@@ -278,5 +278,91 @@ class RunSetupFailureTest(TempDirTest):
         self.assertFalse(os.path.exists(nv.run_state_path(cfg)))
 
 
+@unittest.skipIf(sp is None, "sqlalchemy/bs4 없음")
+class PincruxSkipTest(unittest.TestCase):
+    class FakePage:
+        def __init__(self, final_url=""):
+            self.url = "about:blank"
+            self.final_url = final_url
+            self.visited = []
+
+        async def goto(self, url, **_kwargs):
+            self.visited.append(url)
+            self.url = self.final_url or url
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            return None
+
+    def setUp(self):
+        self._saved = sp.PINCRUX_LIVE_ENABLED
+        sp.configure_pincrux(live_enabled=False)
+        self.logs = []
+
+    def tearDown(self):
+        sp.configure_pincrux(live_enabled=self._saved)
+
+    def _visit(self, page, link):
+        import asyncio
+
+        return asyncio.run(sp.visit_campaign_url(page, link, None, "u", self.logs.append, set()))
+
+    def test_direct_live_link_not_opened(self):
+        page = self.FakePage()
+        detail = self._visit(page, "https://nsl.pincrux.com/live-view.html?bno=1")
+        self.assertEqual(detail.status, "skipped")
+        self.assertEqual(detail.message, sp.PINCRUX_DISABLED_MESSAGE)
+        self.assertEqual(page.visited, [])
+
+    def test_redirect_to_live_skipped(self):
+        page = self.FakePage(final_url="https://nsl.pincrux.com/note.html?x=1")
+        with mock.patch.object(sp, "wait_for_pincrux_source_redirect", mock.AsyncMock()):
+            detail = self._visit(page, "https://external-token.pay.naver.com/abc")
+        self.assertEqual(detail.status, "skipped")
+        self.assertEqual(detail.message, sp.PINCRUX_DISABLED_MESSAGE)
+
+    def test_counts(self):
+        details = [
+            sp.DetailResult(status="visited"),
+            sp.DetailResult(status=sp.UNCONFIRMED),
+            sp.DetailResult(status=sp.UNCONFIRMED),
+            sp.DetailResult(status="skipped", message=sp.PINCRUX_DISABLED_MESSAGE),
+            sp.DetailResult(status="skipped", message="excluded reward URL"),
+        ]
+        self.assertEqual(sp.count_unconfirmed(details), 2)
+        self.assertEqual(sp.count_pincrux_skipped(details), 1)
+
+
+class PincruxNotesTest(unittest.TestCase):
+    def test_notes(self):
+        ar = types.SimpleNamespace(user_id="abc123", unconfirmed_url_count=3, pincrux_skipped_count=2)
+        result = types.SimpleNamespace(account_results=[ar])
+        notes = nv.pincrux_notes(result, {"discord_mask_ids": True})
+        self.assertEqual(len(notes), 2)
+        self.assertIn("3건", notes[0])
+        self.assertIn("2건", notes[1])
+        self.assertNotIn("abc123", " ".join(notes))
+
+    def test_no_notes(self):
+        ar = types.SimpleNamespace(user_id="a", unconfirmed_url_count=0, pincrux_skipped_count=0)
+        self.assertEqual(nv.pincrux_notes(types.SimpleNamespace(account_results=[ar]), {}), [])
+
+    def test_config_default_skips(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"accounts": [{"user_id": "a"}], "data_dir": d}, f)
+            self.assertFalse(nv.load_config(path)["pincrux_live_enabled"])
+
+    def test_apply_settings_old_engine(self):
+        calls = []
+
+        def old_configure(click=None, wait_seconds=None, diagnostic=None):
+            calls.append((click, wait_seconds, diagnostic))
+
+        fake = types.SimpleNamespace(configure_browser=None, configure_pincrux=old_configure)
+        nv.apply_engine_settings(fake, {"pincrux_live_enabled": False})
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
