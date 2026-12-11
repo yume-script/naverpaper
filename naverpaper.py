@@ -147,9 +147,41 @@ def load_config(path):
     }
 
 
+# ---------------------------------------------------------------- 데이터 폴더 권한
+def harden_data_dir(data_dir):
+    """data/ 에는 쿠키(세션), 브라우저 프로필, 로그, DB 가 있으므로 소유자만 접근하게 한다.
+
+    이후 이 프로세스가 만드는 파일은 umask 077 로 소유자 전용이 되고, 예전 버전이 만든 파일도 권한을 줄인다.
+    """
+    try:
+        os.umask(0o077)
+    except Exception:
+        pass
+    os.makedirs(data_dir, exist_ok=True)
+    targets = [data_dir]
+    for sub in ("cookies", "browser_profiles"):
+        path = os.path.join(data_dir, sub)
+        if os.path.isdir(path):
+            targets.append(path)
+    for path in targets:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    cookie_dir = os.path.join(data_dir, "cookies")
+    if os.path.isdir(cookie_dir):
+        for name in os.listdir(cookie_dir):
+            path = os.path.join(cookie_dir, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+
+
 # ---------------------------------------------------------------- 로깅 / 락
 def setup_logging(data_dir, verbose=False):
-    os.makedirs(data_dir, exist_ok=True)
+    harden_data_dir(data_dir)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.handlers.clear()
@@ -946,7 +978,7 @@ def notify_run(cfg, result, db_path):
     run_used = {uid: 0 for uid in account_ids}
     for ar in getattr(result, "account_results", []) or []:
         run_used[getattr(ar, "user_id", "")] = int(getattr(ar, "used_points", 0) or 0)
-    embed = build_embed(cfg, title, stats, run_points, result.message if is_error else "", notes=notes, alert=bool(problems), run_used=run_used)
+    embed = build_embed(cfg, title, stats, run_points, _clean_text(result.message, cfg) if is_error else "", notes=notes, alert=bool(problems), run_used=run_used)
     if send_discord(url, {"embeds": [embed]}):
         logger.info("디스코드 알림 전송 완료")
 
@@ -970,23 +1002,26 @@ def cmd_run(np, cfg, args):
             logger.exception("이전 실행 상태 확인 실패")
         begin_run_state(cfg, tracker, "cron 실행")
         watchdog.start()
-        apply_engine_settings(np, cfg)
-        seed_cookies(np, cfg, cfg["accounts"])
-        run_cfg = np.RunConfig(
-            db_path=os.path.join(cfg["data_dir"], "naverpaper.sqlite"),
-            cookie_dir=os.path.join(cfg["data_dir"], "cookies"),
-            accounts=build_accounts(np, cfg["accounts"]),
-            reward_proxy_url=cfg["reward_proxy_url"],
-            login_proxy_url=cfg["login_proxy_url"],
-            no_paper_record=cfg["no_paper_record"],
-            keep_campaign_days=cfg["keep_campaign_days"],
-            keep_user_days=cfg["keep_user_days"],
-        )
+
         def engine_log(message):
             logger.info("%s", message)
             tracker.log(message)
 
         try:
+            # 준비 단계(브라우저 설정, 쿠키 시드)도 같은 try 안에 둔다: 여기서 예외가 나도 크래시 알림을 보내고
+            # 상태 파일을 정리해야 다음 실행에서 '비정상 종료' 오경보가 나지 않는다.
+            apply_engine_settings(np, cfg)
+            seed_cookies(np, cfg, cfg["accounts"])
+            run_cfg = np.RunConfig(
+                db_path=os.path.join(cfg["data_dir"], "naverpaper.sqlite"),
+                cookie_dir=os.path.join(cfg["data_dir"], "cookies"),
+                accounts=build_accounts(np, cfg["accounts"]),
+                reward_proxy_url=cfg["reward_proxy_url"],
+                login_proxy_url=cfg["login_proxy_url"],
+                no_paper_record=cfg["no_paper_record"],
+                keep_campaign_days=cfg["keep_campaign_days"],
+                keep_user_days=cfg["keep_user_days"],
+            )
             result = np.run_sync(run_cfg, log=engine_log)
         except KeyboardInterrupt:
             finish_run(cfg, watchdog)  # 사용자가 직접 중단한 것은 비정상 종료로 보지 않는다
@@ -1307,6 +1342,7 @@ def cmd_login(np, cfg, args):
             result = np.submit_login_captcha_sync(target["user_id"], text, cookie_dir, log=log)
             if result.get("ret") == "success" and result.get("cookies"):
                 logger.info("로그인 성공: 쿠키 저장 완료 (%s)", target["user_id"])
+                np.close_login_session_sync(target["user_id"])
                 return EXIT_OK
             logger.warning("로그인 미완료: %s", result.get("msg"))
 
