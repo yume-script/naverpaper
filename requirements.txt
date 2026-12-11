@@ -1,7 +1,8 @@
-aiohttp>=3.9.1
-beautifulsoup4>=4.12.2
-playwright>=1.52.0
-playwright-stealth>=2.0.3
-SQLAlchemy>=2.0.49
-mcp>=1.10
-uvicorn>=0.30
+aiohttp>=3.9.1,<4
+beautifulsoup4>=4.12.2,<5
+playwright>=1.52.0,<2
+playwright-stealth>=2.0.3,<3
+SQLAlchemy>=2.0.49,<3
+# MCP 서버(naverpaper_mcp.py)용. requirements-mcp.txt 와 같은 내용
+mcp>=1.10,<2
+uvicorn>=0.30,<1

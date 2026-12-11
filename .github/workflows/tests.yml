@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        # 브라우저는 필요 없는 테스트만 돌린다 (playwright 는 엔진 안에서 필요할 때만 import)
+        run: pip install "SQLAlchemy>=2.0.49,<3" "beautifulsoup4>=4.12.2,<5" pyflakes
+      - name: pyflakes
+        run: python -m pyflakes naverpaper.py naverpaper_mcp.py source_naverpaper.py tests
+      - name: unittest
+        run: python -m unittest discover -s tests -v
