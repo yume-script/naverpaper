@@ -581,9 +581,28 @@ def check_cookie_status(nid: str, cookie_dir: str):
         return False, f"cookie read error: {e}"
 
 
+def _open_private(path: str):
+    """소유자만 읽고 쓸 수 있는(0600) 파일로 연다. 이미 있는 파일도 권한을 줄인다."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):  # Windows 등
+        pass
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def _makedirs_private(path: str):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def save_storage_state(cookie_dir: str, nid: str, storage_state):
-    os.makedirs(cookie_dir, exist_ok=True)
-    with open(cookie_path(cookie_dir, nid), "w", encoding="utf-8") as f:
+    # NID_AUT/NID_SES 는 비밀번호와 같은 수준의 비밀 값이므로 소유자만 읽을 수 있게 저장한다
+    _makedirs_private(cookie_dir)
+    with _open_private(cookie_path(cookie_dir, nid)) as f:
         json.dump(storage_state, f, ensure_ascii=False, indent=2)
 
 
@@ -1009,9 +1028,9 @@ def _read_balance_state(cookie_dir: str, user_id: str) -> dict:
 
 def _write_balance_state(cookie_dir: str, user_id: str, state: dict):
     try:
-        os.makedirs(cookie_dir, exist_ok=True)
+        _makedirs_private(cookie_dir)
         state["at"] = datetime.now().isoformat(timespec="seconds")
-        with open(_balance_file(cookie_dir, user_id), "w", encoding="utf-8") as f:
+        with _open_private(_balance_file(cookie_dir, user_id)) as f:
             json.dump(state, f)
     except OSError:
         pass

@@ -98,15 +98,20 @@ def _mask(user_id):
 
 
 def _resolve_account(cfg, ref):
-    """전체 아이디, 마스킹된 표기(abc•••), 1부터 시작하는 번호 중 어느 것이든 받는다."""
+    """전체 아이디, 마스킹된 표기(abc•••), 1부터 시작하는 번호 중 어느 것이든 받는다.
+
+    마스킹된 표기가 여러 계정과 겹치면 None 을 돌려준다 (index 번호를 써야 한다)."""
     ref = str(ref or "").strip()
     accounts = cfg["accounts"]
     for acc in accounts:
         if acc["user_id"] == ref:
             return acc
-    for acc in accounts:
-        if _mask(acc["user_id"]) == ref:
-            return acc
+    masked = [acc for acc in accounts if _mask(acc["user_id"]) == ref]
+    if len(masked) == 1:
+        return masked[0]
+    if len(masked) > 1:
+        # 앞 3글자가 같은 계정이 여러 개면 마스킹 표기로는 구분할 수 없다: 엉뚱한 계정을 고르지 않도록 거부한다
+        return None
     if ref.isdigit() and 1 <= int(ref) <= len(accounts):
         return accounts[int(ref) - 1]
     return None
@@ -172,6 +177,14 @@ def _login_active():
         return bool(_LOGIN)
 
 
+def _safe_cfg():
+    """비밀 값 가리기용 설정. 설정을 읽지 못해도 가리기 자체는 계속한다."""
+    try:
+        return _cfg()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _start_job(kind, fn):
     if _login_active():
         return {"started": False, "reason": "캡차 로그인이 진행 중입니다. 완료하거나 만료(최대 5분)된 뒤 다시 시도하세요."}
@@ -187,7 +200,7 @@ def _start_job(kind, fn):
             result = fn()
         except Exception as e:  # noqa: BLE001
             logger.exception("%s 작업 오류", kind)
-            state, error = "error", _scrub(str(e))[:300]
+            state, error = "error", _scrub(str(e), _safe_cfg())[:300]
         with _JOB_LOCK:
             _JOB.update(state=state, finished_at=_now(), result=result, error=error)
 
@@ -232,19 +245,20 @@ def _do_run():
         return {"status": "skipped", "message": "다른 수집 또는 로그인이 이미 진행 중이라 건너뜁니다."}
     tracker, watchdog = _begin_guard(cfg, "MCP 수집 실행")
     try:
-        nv.apply_engine_settings(np, cfg)
-        nv.seed_cookies(np, cfg, cfg["accounts"])
-        run_cfg = np.RunConfig(
-            db_path=p["db"],
-            cookie_dir=p["cookies"],
-            accounts=nv.build_accounts(np, cfg["accounts"]),
-            reward_proxy_url=cfg["reward_proxy_url"],
-            login_proxy_url=cfg["login_proxy_url"],
-            no_paper_record=cfg["no_paper_record"],
-            keep_campaign_days=cfg["keep_campaign_days"],
-            keep_user_days=cfg["keep_user_days"],
-        )
         try:
+            # 준비 단계도 같은 try 안에 둔다 (예외가 나도 크래시 알림 + 상태 파일 정리)
+            nv.apply_engine_settings(np, cfg)
+            nv.seed_cookies(np, cfg, cfg["accounts"])
+            run_cfg = np.RunConfig(
+                db_path=p["db"],
+                cookie_dir=p["cookies"],
+                accounts=nv.build_accounts(np, cfg["accounts"]),
+                reward_proxy_url=cfg["reward_proxy_url"],
+                login_proxy_url=cfg["login_proxy_url"],
+                no_paper_record=cfg["no_paper_record"],
+                keep_campaign_days=cfg["keep_campaign_days"],
+                keep_user_days=cfg["keep_user_days"],
+            )
             result = np.run_sync(run_cfg, log=_guarded_log(tracker))
         except Exception as e:  # noqa: BLE001
             _notify_safely(nv.notify_crash, cfg, e, tracker, "MCP 수집 실행")
@@ -273,9 +287,9 @@ def _do_link(url):
         return {"status": "skipped", "message": "다른 수집 또는 로그인이 이미 진행 중이라 건너뜁니다."}
     tracker, watchdog = _begin_guard(cfg, "MCP 링크 적립")
     try:
-        nv.apply_engine_settings(np, cfg)
-        nv.seed_cookies(np, cfg, cfg["accounts"])
         try:
+            nv.apply_engine_settings(np, cfg)
+            nv.seed_cookies(np, cfg, cfg["accounts"])
             result = np.run_manual_link_sync(
                 p["db"],
                 p["cookies"],
@@ -323,7 +337,7 @@ def _verify(account):
         target = _resolve_account(cfg, account)
         targets = [target] if target else []
         if not targets:
-            return {"error": "해당 계정을 찾을 수 없습니다. naverpaper_status 의 index 또는 account 값을 사용하세요."}
+            return {"error": "해당 계정을 찾을 수 없거나 마스킹된 표기가 여러 계정과 겹칩니다. naverpaper_status 의 index 번호를 사용하세요."}
     else:
         targets = list(cfg["accounts"])
     cookie_dir = _paths(cfg)["cookies"]
@@ -453,7 +467,7 @@ def _latest_run(db_path):
         "earned_points": int(row[5] or 0),
         "used_points": sum(a["used_points"] for a in accounts),
         "accounts": accounts,
-        "message": _scrub(row[6] or ""),
+        "message": _scrub(row[6] or "", _safe_cfg()),
     }
 
 
@@ -559,7 +573,7 @@ def _login_start(account):
     np = _np()
     target = _resolve_account(cfg, account)
     if not target:
-        return {"status": "error", "message": "해당 계정을 찾을 수 없습니다. naverpaper_status 의 index 또는 account 값을 사용하세요."}, None
+        return {"status": "error", "message": "해당 계정을 찾을 수 없거나 마스킹된 표기가 여러 계정과 겹칩니다. naverpaper_status 의 index 번호를 사용하세요."}, None
     if not target["password"]:
         return {"status": "error", "message": "config.json 에 이 계정의 비밀번호가 없어 자동 로그인을 시작할 수 없습니다."}, None
     with _JOB_LOCK:
@@ -596,7 +610,7 @@ def _login_submit(account, captcha_text):
     np = _np()
     target = _resolve_account(cfg, account)
     if not target:
-        return {"status": "error", "message": "해당 계정을 찾을 수 없습니다."}, None
+        return {"status": "error", "message": "해당 계정을 찾을 수 없거나 마스킹된 표기가 여러 계정과 겹칩니다. naverpaper_status 의 index 번호를 사용하세요."}, None
     user_id = target["user_id"]
     with _LOGIN_LOCK:
         entry = _LOGIN.get(user_id)
@@ -783,7 +797,7 @@ def build_server(host, port, allowed_hosts):
 
 def _setup_logging(data_dir, verbose=False):
     """stdio 전송은 stdout 이 프로토콜 채널이라 로그는 파일과 stderr 로만 보낸다."""
-    os.makedirs(data_dir, exist_ok=True)
+    nv.harden_data_dir(data_dir)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.handlers.clear()
