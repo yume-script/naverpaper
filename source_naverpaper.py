@@ -1743,7 +1743,6 @@ def campaign_relevant_body(body_text: str) -> str:
 async def click_and_dwell(page, locator, dwell_seconds: float, user_id: str, emit: Callable[[str], None], label: str, js_click: bool = False):
     context = page.context
     before_pages = list(context.pages)
-    before_url = page.url
     if js_click:
         await locator.evaluate(
             """el => {
@@ -2131,7 +2130,6 @@ async def wait_for_campaign2_popup(page, timeout_ms: int = 12000):
 async def click_campaign2_point_button_and_dwell(page, dwell_seconds: float, user_id: str, emit: Callable[[str], None]):
     context = page.context
     before_pages = list(context.pages)
-    before_url = page.url
     clicked = await page.evaluate(
         """() => {
             const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
@@ -2233,10 +2231,6 @@ async def handle_pincrux_shopping_live(page, link: str, user_id: str, emit: Call
         except Exception as e:
             emit(f"{user_id}: pincrux live finish click failed selector={selector} error={e}")
     await campaign_page_diagnostic(watched_page, user_id, "pincrux live watched", emit)
-    try:
-        body_text = await watched_page.locator("body").inner_text(timeout=3000)
-    except Exception:
-        body_text = ""
     message = f"pincrux live clicked, watched {live_dwell_seconds}s, and finish clicked" if completed else f"pincrux live clicked and watched {live_dwell_seconds}s; finish button not found"
     if short_reward_count > 0:
         message += f"; short live cards visited: {short_reward_count}"
@@ -2335,113 +2329,6 @@ async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[st
                 except Exception:
                     pass
     return visited
-
-
-async def expand_pincrux_live_more(page, max_clicks: int = 5):
-    for _ in range(max_clicks):
-        try:
-            button = page.locator("button, a, [role='button']").filter(has_text="라이브 더 보기").first
-            if await button.count() == 0:
-                break
-            await button.scroll_into_view_if_needed(timeout=2000)
-            await button.click(timeout=3000, force=True)
-            await asyncio.sleep(0.7)
-        except Exception:
-            break
-
-
-async def collect_pincrux_short_live_rows(page):
-    return await page.evaluate(
-        """() => {
-            const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
-            const toHref = el => {
-                const href = el.href || '';
-                if (href) return href;
-                const onclick = el.getAttribute('onclick') || '';
-                const match = onclick.match(/Go\\(['"]([^'"]+)['"]/);
-                if (!match) return '';
-                try {
-                    return new URL(match[1].replace(/&amp;/g, '&'), location.href).href;
-                } catch (e) {
-                    return match[1].replace(/&amp;/g, '&');
-                }
-            };
-            const candidates = [];
-            const seen = new Set();
-            const roots = Array.from(document.querySelectorAll('a[href], button, [role="button"], [onclick], .comming-list-item'));
-            for (const el of roots) {
-                const text = norm(el.innerText || el.textContent);
-                const onclick = el.getAttribute('onclick') || '';
-                const href = toHref(el);
-                const secondsMatch = text.match(/(\\d+)\\s*초\\s*보면/);
-                const pointMatch = text.match(/(\\d+)\\s*원/);
-                const isShortLive =
-                    secondsMatch ||
-                    ((href.includes('note.html') || onclick.includes('note.html')) && pointMatch) ||
-                    ((href.includes('live-view.html') || onclick.includes('live-view.html')) && pointMatch);
-                if (!isShortLive || /적립\\s*완료|적립완료/.test(text)) continue;
-                const rect = el.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0) continue;
-                if (!el.dataset.naverpaperShortLiveId) {
-                    el.dataset.naverpaperShortLiveId = String(candidates.length + 1);
-                }
-                let seconds = secondsMatch ? Number(secondsMatch[1] || 1) : 1;
-                if (!secondsMatch && (href.includes('live-view.html') || onclick.includes('live-view.html'))) {
-                    seconds = 5;
-                }
-                const key = href || el.dataset.naverpaperShortLiveId || text;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                candidates.push({
-                    id: el.dataset.naverpaperShortLiveId,
-                    href,
-                    text,
-                    seconds,
-                    point: pointMatch ? Number(pointMatch[1] || 0) : 0
-                });
-            }
-            return candidates;
-        }"""
-    )
-
-
-async def follow_pincrux_note_reward_button(page, seconds: int):
-    try:
-        body_text = await page.locator("body").inner_text(timeout=2000)
-    except Exception:
-        body_text = ""
-    if "초 보고" not in body_text or "적립" not in body_text:
-        return page
-    before_pages = list(page.context.pages)
-    clicked = await page.evaluate(
-        """(seconds) => {
-            const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
-            const exact = new RegExp(String(seconds) + '\\\\s*초\\\\s*보고\\\\s*\\\\d+\\\\s*원\\\\s*적립');
-            const loose = /\\d+\\s*초\\s*보고\\s*\\d+\\s*원\\s*적립/;
-            for (const el of Array.from(document.querySelectorAll('button, a, [role="button"], [onclick]'))) {
-                const text = norm(el.innerText || el.textContent);
-                if (!exact.test(text) && !loose.test(text)) continue;
-                const rect = el.getBoundingClientRect();
-                const style = window.getComputedStyle(el);
-                if (rect.width <= 0 || rect.height <= 0 || style.display === 'none' || style.visibility === 'hidden') continue;
-                el.click();
-                return true;
-            }
-            return false;
-        }""",
-        seconds,
-    )
-    if not clicked:
-        return page
-    await asyncio.sleep(1)
-    pages = list(page.context.pages)
-    new_pages = [candidate for candidate in pages if candidate not in before_pages]
-    active_page = new_pages[-1] if new_pages else page
-    try:
-        await active_page.wait_for_load_state("domcontentloaded", timeout=5000)
-    except Exception:
-        pass
-    return active_page
 
 
 async def expand_pincrux_live_more(page, max_clicks: int = 5):
@@ -3336,7 +3223,6 @@ async def process_url(url, session, process_func, collected_urls, emit, proxy_ur
 
 
 async def process_clien_url(url, soup, session, collected_urls, emit, proxy_url: str = ""):
-    initial_count = len(collected_urls)
     naver_links = []
     for span in soup.select('[class="list_item symph-row"]'):
         a_tag = span.select_one(':-soup-contains("네이버")')
@@ -3353,7 +3239,6 @@ async def process_clien_url(url, soup, session, collected_urls, emit, proxy_url:
 
 
 async def process_ppomppu_url(url, soup, session, collected_urls, emit, proxy_url: str = ""):
-    initial_count = len(collected_urls)
     base_url = "https://m.ppomppu.co.kr"
     naver_links = []
     for a_tag in soup.find_all("a", href=True):
@@ -3554,7 +3439,6 @@ async def process_damoang_url(url, soup, session, collected_urls, emit, proxy_ur
     from playwright.async_api import async_playwright
     from playwright_stealth import Stealth
 
-    initial_count = len(collected_urls)
     launch_kwargs = {"headless": True}
     proxy = playwright_proxy(proxy_url)
     if proxy:
@@ -3600,7 +3484,6 @@ async def process_damoang_url(url, soup, session, collected_urls, emit, proxy_ur
                         pass
                     detail_html = await page.content()
                     inner_soup = BeautifulSoup(detail_html, "html.parser")
-                    before_count = len(collected_urls)
                     for a_tag in inner_soup.find_all("a", href=True):
                         href = a_tag.get("href")
                         if is_reward_url(href):
@@ -3627,7 +3510,6 @@ async def process_naverpay_point_main(
     from playwright_stealth import Stealth
 
     url = NAVERPAY_MAIN_URL
-    initial_count = len(collected_urls)
     storage_state = await ensure_cookie_storage_state(account, session_db, cookie_dir, login_proxy_url, emit)
     if not storage_state:
         emit(f"naverpay point main skipped for {account.user_id}: cookie missing")
@@ -3662,10 +3544,7 @@ async def process_naverpay_point_main(
             point_rows = await _naverpay_text_hrefs(page, "클릭하고")
             live_rows = await _naverpay_text_hrefs(page, "쇼핑라이브 보고")
 
-            point_rows.extend(await _naverpay_text_hrefs(page, "\ud074\ub9ad\ud558\uace0"))
-            live_rows.extend(await _naverpay_text_hrefs(page, "\uc1fc\ud551\ub77c\uc774\ube0c \ubcf4\uace0"))
-
-            for href, text in live_rows:
+            for href, _label in live_rows:
                 if is_reward_url(href):
                     add_reward_url(collected_urls, href)
                 elif is_pincrux_page_url(href):
@@ -3673,7 +3552,7 @@ async def process_naverpay_point_main(
                 elif is_pincrux_source_url(href):
                     collected_urls.add(canonical_reward_url(href))
 
-            for href, text in point_rows:
+            for href, _label in point_rows:
                 if is_reward_url(href):
                     add_reward_url(collected_urls, href)
                     emit(f"naverpay point main direct click link: {href}")

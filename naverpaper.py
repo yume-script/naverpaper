@@ -180,6 +180,59 @@ def harden_data_dir(data_dir):
 
 
 # ---------------------------------------------------------------- 로깅 / 락
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
+
+
+class SharedRotatingFileHandler(RotatingFileHandler):
+    """여러 프로세스(cron 실행, MCP 서버)가 같은 로그 파일에 쓸 때 쓰는 순환 핸들러.
+
+    다른 프로세스가 파일을 순환(이름 변경)하면 WatchedFileHandler 처럼 새 파일을 다시 연다.
+    그래서 어느 프로세스든 크기를 넘기면 순환하고, 순환된 옛 파일에 계속 쓰지 않는다.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._dev_ino = self._stat_ids()
+
+    def _stat_ids(self):
+        try:
+            st = os.stat(self.baseFilename)
+            return st.st_dev, st.st_ino
+        except OSError:
+            return None
+
+    def _reopen_if_needed(self):
+        current = self._stat_ids()
+        if current != self._dev_ino or self.stream is None:
+            if self.stream is not None:
+                try:
+                    self.stream.flush()
+                    self.stream.close()
+                except OSError:
+                    pass
+            self.stream = self._open()
+            self._dev_ino = self._stat_ids()
+
+    def emit(self, record):
+        try:
+            self._reopen_if_needed()
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
+            return
+        super().emit(record)
+
+    def doRollover(self):
+        super().doRollover()
+        self._dev_ino = self._stat_ids()
+
+
+def log_file_handler(data_dir):
+    return SharedRotatingFileHandler(
+        os.path.join(data_dir, "naverpaper.log"), maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8"
+    )
+
+
 def setup_logging(data_dir, verbose=False):
     harden_data_dir(data_dir)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
@@ -188,9 +241,7 @@ def setup_logging(data_dir, verbose=False):
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     logger.addHandler(sh)
-    fh = RotatingFileHandler(
-        os.path.join(data_dir, "naverpaper.log"), maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
-    )
+    fh = log_file_handler(data_dir)
     fh.setFormatter(fmt)
     logger.addHandler(fh)
 
@@ -419,9 +470,9 @@ def print_recent_runs(db_path, limit):
         ).fetchall()
         print(f"\n== 최근 {len(runs)}회 실행 ==")
         print(f"{'번호':>5} {'시작 시각':<20}{'상태':<12}{'방문':>6}{'적립':>10}   계정별")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(run_account_summary)")}
+        used_col = "COALESCE(used_points,0)" if "used_points" in cols else "0"
         for run_id, started, status, visited, points in runs:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(run_account_summary)")}
-            used_col = "COALESCE(used_points,0)" if "used_points" in cols else "0"
             per = conn.execute(
                 f"SELECT user_id, COALESCE(estimated_points,0), {used_col} FROM run_account_summary WHERE run_id=? ORDER BY id",
                 (run_id,),
@@ -983,6 +1034,31 @@ def notify_run(cfg, result, db_path):
         logger.info("디스코드 알림 전송 완료")
 
 
+# ---------------------------------------------------------------- DB 백업
+DB_BACKUP_KEEP = 5
+
+
+def backup_db(db_path, keep=DB_BACKUP_KEEP):
+    """DB 를 수정하기 전에 백업하고, 오래된 백업은 최근 keep 개만 남기고 지운다. 백업 파일 경로를 돌려준다."""
+    import glob
+    import shutil
+
+    backup = f"{db_path}.bak-{datetime.now():%Y%m%d-%H%M%S}"
+    shutil.copy2(db_path, backup)
+    try:
+        os.chmod(backup, 0o600)
+    except OSError:
+        pass
+    # 이름에 시각이 들어 있어 이름순 정렬이 곧 시간순이다
+    old = sorted(glob.glob(glob.escape(db_path) + ".bak-*"))[:-keep] if keep > 0 else []
+    for path in old:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return backup
+
+
 # ---------------------------------------------------------------- 명령
 def cmd_run(np, cfg, args):
     lock = RunLock(os.path.join(cfg["data_dir"], "naverpaper.lock"))
@@ -1127,8 +1203,6 @@ def cmd_verify(np, cfg, args):
 
 def cmd_set_points(np, cfg, args):
     """잘못 기록된 실행의 적립액을 바로잡는다 (예: 잔액을 잘못 읽어 전체 잔액이 한 번에 적립된 것으로 기록된 경우)."""
-    import shutil
-
     db_path = os.path.join(cfg["data_dir"], "naverpaper.sqlite")
     if not _db_exists(db_path):
         logger.error("DB가 없습니다: %s", db_path)
@@ -1157,8 +1231,7 @@ def cmd_set_points(np, cfg, args):
                 if input("이 값으로 바꿀까요? (y/N) ").strip().lower() not in ("y", "yes"):
                     print("취소했습니다.")
                     return EXIT_OK
-            backup = f"{db_path}.bak-{datetime.now():%Y%m%d-%H%M%S}"
-            shutil.copy2(db_path, backup)
+            backup = backup_db(db_path)
             conn.execute("UPDATE run_account_summary SET estimated_points=? WHERE id=?", (args.points, row[0]))
             conn.execute(
                 "UPDATE run_history SET estimated_points=(SELECT COALESCE(SUM(estimated_points),0) FROM run_account_summary WHERE run_id=?) WHERE id=?",
@@ -1175,8 +1248,6 @@ def cmd_set_points(np, cfg, args):
 
 def cmd_clear_visits(np, cfg, args):
     """계정의 방문 기록을 지워 링크를 다시 시도하게 한다 (적립 없이 방문 기록만 남은 경우: 로그인 풀림, 약관 미동의 등)."""
-    import shutil
-
     db_path = os.path.join(cfg["data_dir"], "naverpaper.sqlite")
     if not _db_exists(db_path):
         logger.error("DB가 없습니다: %s", db_path)
@@ -1204,8 +1275,7 @@ def cmd_clear_visits(np, cfg, args):
                 if input("삭제할까요? (y/N) ").strip().lower() not in ("y", "yes"):
                     print("취소했습니다.")
                     return EXIT_OK
-            backup = f"{db_path}.bak-{datetime.now():%Y%m%d-%H%M%S}"
-            shutil.copy2(db_path, backup)
+            backup = backup_db(db_path)
             conn.execute(f"DELETE FROM url_visits WHERE {where}", params)
             conn.commit()
             print(f"{count}건을 삭제했습니다. (백업: {backup}) 다음 실행에서 해당 링크를 다시 시도합니다.")

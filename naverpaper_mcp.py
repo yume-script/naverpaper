@@ -34,7 +34,6 @@ import sqlite3
 import sys
 import threading
 from datetime import datetime
-from logging.handlers import WatchedFileHandler
 from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -520,17 +519,48 @@ def _login_cleanup(user_id):
     entry["lock"].release()
 
 
-def _login_expire(user_id):
+def _login_expire(user_id, token):
+    """대기 시간이 지난 로그인 세션을 닫는다.
+
+    제출을 처리하는 중이거나(busy) 그사이 타이머가 새로 걸렸으면(token 불일치) 아무것도 하지 않는다:
+    처리 중인 브라우저를 닫고 락을 풀어 버리는 경쟁을 막는다.
+    """
+    with _LOGIN_LOCK:
+        entry = _LOGIN.get(user_id)
+        if not entry or entry.get("busy") or entry.get("timer_token") is not token:
+            return
     logger.info("캡차 로그인 대기 시간이 지나 세션을 닫습니다.")
     _login_cleanup(user_id)
 
 
 def _arm_timer(user_id, entry):
     entry["timer"].cancel()
-    timer = threading.Timer(LOGIN_TIMEOUT_SECONDS, _login_expire, args=(user_id,))
+    token = object()
+    timer = threading.Timer(LOGIN_TIMEOUT_SECONDS, _login_expire, args=(user_id, token))
     timer.daemon = True
-    entry["timer"] = timer
+    with _LOGIN_LOCK:
+        entry["timer"] = timer
+        entry["timer_token"] = token
     timer.start()
+
+
+def _claim_login(user_id):
+    """제출 처리를 시작한다: 만료 타이머를 멈추고 busy 표시. (entry, 오류 메시지) 중 하나를 돌려준다."""
+    with _LOGIN_LOCK:
+        entry = _LOGIN.get(user_id)
+        if not entry:
+            return None, "진행 중인 로그인이 없거나 만료되었습니다. naverpaper_login_start 부터 다시 시작하세요."
+        if entry.get("busy"):
+            return None, "이 계정의 로그인 요청을 이미 처리하고 있습니다. 끝난 뒤 다시 시도하세요."
+        entry["busy"] = True
+        entry["timer"].cancel()
+        entry["timer_token"] = None
+        return entry, ""
+
+
+def _release_login(user_id, entry):
+    with _LOGIN_LOCK:
+        entry["busy"] = False
 
 
 def _login_payload(user_id, result, entry, cfg):
@@ -581,6 +611,10 @@ def _login_start(account):
             return {"status": "error", "message": f"{_JOB['kind']} 작업이 실행 중입니다. 끝난 뒤 다시 시도하세요."}, None
 
     user_id = target["user_id"]
+    with _LOGIN_LOCK:
+        previous = _LOGIN.get(user_id)
+        if previous and previous.get("busy"):
+            return {"status": "error", "message": "이 계정의 로그인 요청을 이미 처리하고 있습니다. 끝난 뒤 다시 시도하세요."}, None
     _login_cleanup(user_id)  # 이전 세션이 남아 있으면 정리
     p = _paths(cfg)
     os.makedirs(cfg["data_dir"], exist_ok=True)
@@ -588,7 +622,7 @@ def _login_start(account):
     if not lock.acquire():
         return {"status": "error", "message": "다른 수집 또는 로그인이 진행 중입니다."}, None
 
-    entry = {"lock": lock, "timer": threading.Timer(0, lambda: None), "attempts": 0}
+    entry = {"lock": lock, "timer": threading.Timer(0, lambda: None), "timer_token": None, "attempts": 0, "busy": True}
     with _LOGIN_LOCK:
         _LOGIN[user_id] = entry
     try:
@@ -602,6 +636,7 @@ def _login_start(account):
         logger.exception("로그인 화면 열기 실패")
         _login_cleanup(user_id)
         return {"status": "error", "message": _scrub(str(e), cfg)[:300]}, None
+    _release_login(user_id, entry)
     return _login_payload(user_id, result, entry, cfg)
 
 
@@ -612,10 +647,9 @@ def _login_submit(account, captcha_text):
     if not target:
         return {"status": "error", "message": "해당 계정을 찾을 수 없거나 마스킹된 표기가 여러 계정과 겹칩니다. naverpaper_status 의 index 번호를 사용하세요."}, None
     user_id = target["user_id"]
-    with _LOGIN_LOCK:
-        entry = _LOGIN.get(user_id)
+    entry, error = _claim_login(user_id)
     if not entry:
-        return {"status": "error", "message": "진행 중인 로그인이 없거나 만료되었습니다. naverpaper_login_start 부터 다시 시작하세요."}, None
+        return {"status": "error", "message": error}, None
     entry["attempts"] += 1
     try:
         result = np.submit_login_captcha_sync(user_id, str(captcha_text or "").strip(), _paths(cfg)["cookies"], log=_engine_log)
@@ -623,6 +657,7 @@ def _login_submit(account, captcha_text):
         logger.exception("캡차 제출 실패")
         _login_cleanup(user_id)
         return {"status": "error", "message": _scrub(str(e), cfg)[:300]}, None
+    _release_login(user_id, entry)
     return _login_payload(user_id, result, entry, cfg)
 
 
@@ -801,7 +836,8 @@ def _setup_logging(data_dir, verbose=False):
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.handlers.clear()
-    for handler in (WatchedFileHandler(os.path.join(data_dir, "naverpaper.log"), encoding="utf-8"), logging.StreamHandler(sys.stderr)):
+    # cron 실행과 같은 파일에 쓰므로 순환을 함께 처리하는 핸들러를 쓴다 (MCP 만 돌려도 로그가 끝없이 커지지 않게)
+    for handler in (nv.log_file_handler(data_dir), logging.StreamHandler(sys.stderr)):
         handler.setFormatter(fmt)
         logger.addHandler(handler)
 

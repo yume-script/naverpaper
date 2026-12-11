@@ -1,7 +1,7 @@
 # 네이버 폐지 줍기 (독립 실행 / cron용)
 
 flaskfarm 플러그인 [`ff_naverpaper`](https://gitlab.com/sukajds/ff_naverpaper)를 플러그인 없이 단독으로 실행하도록 바꾼 버전입니다.
-수집 엔진(`source_naverpaper.py`)은 원본 그대로이고, 실행부만 `naverpaper.py`(CLI)로 대체했습니다.
+수집 엔진(`source_naverpaper.py`)은 원본을 바탕으로 세션 만료 처리, 적립액 계산, 브라우저 설정 등을 고친 버전이고(변경 내역은 "8. 원본 대비 엔진 변경 내역"), 실행부는 `naverpaper.py`(CLI)로 대체했습니다.
 
 - cron으로 1회 실행하고 종료
 - 실행마다 이번 적립 금액과 계정별 누적 합계 출력
@@ -466,7 +466,7 @@ ExecStart=/usr/bin/xvfb-run -a /mnt/naverpaper/venv/bin/python /mnt/naverpaper/n
 ```
 /mnt/naverpaper/
   naverpaper.py            실행 파일
-  source_naverpaper.py     수집 엔진 (원본 그대로)
+  source_naverpaper.py     수집 엔진 (원본 기반, 8장의 변경 포함)
   config.json              설정 (git 에 올리지 않음)
   data/
     naverpaper.sqlite      수집·방문·적립 기록 DB
@@ -480,6 +480,10 @@ ExecStart=/usr/bin/xvfb-run -a /mnt/naverpaper/venv/bin/python /mnt/naverpaper/n
 ```
 
 기존 플러그인 데이터를 이어 쓰려면 플러그인의 `data/` 폴더 내용(`naverpaper.sqlite`, `cookies/`, `browser_profiles/`)을 이 `data/`로 복사하세요.
+
+`data/` 폴더는 실행할 때마다 소유자만 접근할 수 있게(폴더 700, 쿠키 파일 600) 권한을 맞추고, 프로그램이 새로 만드는 파일도 소유자 전용입니다. 다른 계정이 로그를 읽어야 한다면 그 계정에서 실행하거나 별도로 복사하세요.
+
+로그(`naverpaper.log`)는 cron 실행과 MCP 서버가 함께 쓰며, 어느 쪽이든 2MB 를 넘기면 순환합니다(최대 4개). `set-points`/`clear-visits` 의 DB 백업(`naverpaper.sqlite.bak-*`)은 최근 5개만 남깁니다.
 
 `.gitignore` 에 `config.json`, `data/`, `venv/` 가 들어 있으니 비밀번호·쿠키·웹훅 토큰이 저장소에 올라가지 않습니다. 저장소가 공개라면 이 항목을 지우지 마세요.
 
@@ -595,7 +599,8 @@ journalctl -u naverpaper-mcp -f
 - 비밀번호, 쿠키 값, 웹훅 주소는 어떤 도구도 돌려주지 않으며 로그 조회 시에도 가립니다. 계정 아이디는 마스킹됩니다.
 - 이 서버는 수집 실행과 로그인을 시킬 수 있습니다. 방화벽(`ufw` 등)으로 5934 포트를 LiteLLM 서버 IP에서만 접근하도록 제한하고, 인터넷에 직접 노출하지 마세요.
 - cron 수집과 MCP 실행은 같은 파일 락을 써서 겹치지 않습니다. 겹치면 MCP는 "건너뜀"으로 응답하고 cron은 종료 코드 2로 끝납니다.
-- 캡차 로그인 중에는 락을 잡고 있어 수집이 시작되지 않습니다. 5분이 지나면 세션이 자동으로 닫히고 락이 풀립니다.
+- 캡차 로그인 중에는 락을 잡고 있어 수집이 시작되지 않습니다. 5분이 지나면 세션이 자동으로 닫히고 락이 풀립니다. 제출을 처리하는 동안에는 대기 시간이 멈추고, 같은 계정의 제출이 겹치면 뒤의 요청을 거부합니다.
+- 마스킹된 아이디(`abc•••`)가 여러 계정과 겹치면 계정을 고르지 않고 거부합니다. 이때는 `index` 번호를 쓰세요.
 
 ---
 
@@ -649,7 +654,7 @@ journalctl -u naverpaper-mcp -f
 ./venv/bin/python naverpaper.py clear-visits 아이디 --all    # 전체 기록 삭제
 ```
 
-삭제 전에 DB를 `naverpaper.sqlite.bak-날짜시각` 으로 백업하고, 수집이 실행 중이면 거부합니다. 이미 적립받은 링크는 다시 방문해도 중복 적립되지 않고, 만료된 이벤트는 적립되지 않습니다.
+삭제 전에 DB를 `naverpaper.sqlite.bak-날짜시각` 으로 백업하고(최근 5개 유지), 수집이 실행 중이면 거부합니다. 이미 적립받은 링크는 다시 방문해도 중복 적립되지 않고, 만료된 이벤트는 적립되지 않습니다.
 
 ### 이전 버전에서 로그인이 풀린 채 처리된 링크 복구 (수동 SQL)
 
@@ -668,3 +673,18 @@ EOF
 ```
 
 이미 적립받은 링크는 다시 방문해도 중복 적립되지 않고(시간만 더 걸림), 만료된 이벤트는 적립되지 않습니다.
+
+---
+
+## 10. 테스트
+
+브라우저나 네이버 계정 없이 도는 단위 테스트가 `tests/` 에 있습니다.
+
+```bash
+cd /mnt/naverpaper
+./venv/bin/python -m unittest discover -s tests -v
+```
+
+## 11. 출처와 라이선스
+
+수집 엔진은 [`sukajds/ff_naverpaper`](https://gitlab.com/sukajds/ff_naverpaper)를 바탕으로 합니다. 원본 저장소에는 라이선스가 명시되어 있지 않습니다(2026-12 확인). 라이선스가 없는 코드는 원칙적으로 저작권자의 허락 없이 재배포할 수 없으므로, 이 저장소를 공개로 유지하려면 원작자에게 허락이나 라이선스 지정을 받는 것이 안전합니다. 그 전까지 이 저장소에는 별도 LICENSE 파일을 두지 않습니다.
