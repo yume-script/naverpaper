@@ -511,6 +511,8 @@ class AccountResult:
     pay_terms_required: bool = False  # 네이버페이 이용약관에 동의하지 않은 계정 (포인트 화면 대신 가입 화면이 나옴)
     used_points: int = 0  # 마지막 확인 이후 잔액이 줄어든 금액 (사용 또는 소멸, 추정)
     balance_after: Optional[int] = None  # 실행 직후 확인한 잔액 (믿을 수 있을 때만)
+    unconfirmed_url_count: int = 0  # 방문은 했지만 적립 완료가 확인되지 않은 쇼핑라이브 링크 수
+    pincrux_skipped_count: int = 0  # pincrux_live_enabled=false 라서 건너뛴 쇼핑라이브 링크 수
 
 
 def cookie_path(cookie_dir: str, nid: str) -> str:
@@ -1792,6 +1794,11 @@ async def click_and_dwell(page, locator, dwell_seconds: float, user_id: str, emi
 PINCRUX_CLICK = True
 PINCRUX_WAIT_SECONDS = 5
 PINCRUX_DIAGNOSTIC = True  # 쇼핑라이브 대기 후 브라우저 환경/영상 재생 상태를 로그에 한 줄 남김
+# False 면 쇼핑라이브(nsl.pincrux.com) 링크를 방문하지 않고 건너뛴다. 적립이 인정되지 않는 환경에서 시간 낭비를 막는다.
+PINCRUX_LIVE_ENABLED = True
+
+UNCONFIRMED = "unconfirmed"  # DetailResult.status: 방문했지만 적립 완료를 확인하지 못함 (방문 수에는 포함)
+PINCRUX_DISABLED_MESSAGE = "pincrux live disabled"
 
 # 브라우저 설정 (모든 브라우저 실행에 적용)
 #   BROWSER_CHANNEL   "" 이면 Playwright 내장 Chromium, "chrome"/"msedge" 면 설치된 실제 브라우저
@@ -1802,8 +1809,10 @@ BROWSER_HEADLESS = True
 BROWSER_ARGS: list = []
 
 
-def configure_pincrux(click=None, wait_seconds=None, diagnostic=None):
-    global PINCRUX_CLICK, PINCRUX_WAIT_SECONDS, PINCRUX_DIAGNOSTIC
+def configure_pincrux(click=None, wait_seconds=None, diagnostic=None, live_enabled=None):
+    global PINCRUX_CLICK, PINCRUX_WAIT_SECONDS, PINCRUX_DIAGNOSTIC, PINCRUX_LIVE_ENABLED
+    if live_enabled is not None:
+        PINCRUX_LIVE_ENABLED = bool(live_enabled)
     if click is not None:
         PINCRUX_CLICK = bool(click)
     if wait_seconds is not None:
@@ -2112,7 +2121,10 @@ async def process_live_view_link(page, link: str, user_id: str, emit: Callable[[
     message = f"live-view watched: {dwell_seconds}s"
     if reward_completed:
         message += "; reward completed"
-    return DetailResult(user_id=user_id, url=link, status="visited", message=message)
+        return DetailResult(user_id=user_id, url=link, status="visited", message=message)
+    message += "; reward not confirmed"
+    emit(f"{user_id}: pincrux reward not confirmed - {page.url}")
+    return DetailResult(user_id=user_id, url=link, status=UNCONFIRMED, message=message)
 
 
 async def wait_for_campaign2_popup(page, timeout_ms: int = 12000):
@@ -2185,9 +2197,12 @@ async def click_campaign2_point_button_and_dwell(page, dwell_seconds: float, use
 
 async def handle_pincrux_shopping_live(page, link: str, user_id: str, emit: Callable[[str], None]):
     await campaign_page_diagnostic(page, user_id, "pincrux shopping live loaded", emit)
-    short_reward_count = await handle_pincrux_short_live_cards(page, user_id, emit)
+    short_reward_count, short_confirmed = await handle_pincrux_short_live_cards(page, user_id, emit)
     if short_reward_count > 0:
-        return DetailResult(user_id=user_id, url=link, status="visited", message=f"pincrux live cards visited: {short_reward_count}")
+        status = "visited" if short_confirmed > 0 else UNCONFIRMED
+        return DetailResult(
+            user_id=user_id, url=link, status=status, message=f"pincrux live cards visited: {short_reward_count}, reward confirmed: {short_confirmed}"
+        )
 
     clicked = False
     watched_page = page
@@ -2234,7 +2249,7 @@ async def handle_pincrux_shopping_live(page, link: str, user_id: str, emit: Call
     message = f"pincrux live clicked, watched {live_dwell_seconds}s, and finish clicked" if completed else f"pincrux live clicked and watched {live_dwell_seconds}s; finish button not found"
     if short_reward_count > 0:
         message += f"; short live cards visited: {short_reward_count}"
-    return DetailResult(user_id=user_id, url=link, status="visited", message=message)
+    return DetailResult(user_id=user_id, url=link, status="visited" if completed else UNCONFIRMED, message=message)
 
 
 async def extract_pincrux_watch_seconds(page, default_seconds: int = 5) -> int:
@@ -2253,14 +2268,16 @@ async def extract_pincrux_watch_seconds(page, default_seconds: int = 5) -> int:
     return max(1, int(default_seconds or 5))
 
 
-async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[str], None]) -> int:
+async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[str], None]) -> tuple[int, int]:
+    """(방문한 카드 수, 적립 완료가 확인된 카드 수)"""
     await expand_pincrux_live_more(page)
     try:
         rows = await collect_pincrux_short_live_rows(page)
     except Exception:
-        return 0
+        return 0, 0
 
     visited = 0
+    confirmed = 0
     source_url = page.url
     for row in rows[:40]:
         href = str(row.get("href") or "")
@@ -2300,6 +2317,9 @@ async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[st
             emit_visited(user_id, active_page.url, emit, dwell_seconds=dwell_seconds, actual_dwell=actual_dwell, ready_wait=ready_wait)
             if reward_completed:
                 emit(f"{user_id}: pincrux reward completed - {active_page.url}")
+                confirmed += 1
+            else:
+                emit(f"{user_id}: pincrux reward not confirmed - {active_page.url}")
             visited += 1
             if work_page is None and active_page is not page:
                 try:
@@ -2328,7 +2348,7 @@ async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[st
                     await page.bring_to_front()
                 except Exception:
                     pass
-    return visited
+    return visited, confirmed
 
 
 async def expand_pincrux_live_more(page, max_clicks: int = 5):
@@ -2484,6 +2504,25 @@ async def wait_for_pincrux_reward_completion(page, timeout_ms: int = 5000) -> bo
     return False
 
 
+def is_pincrux_live_url(url: str) -> bool:
+    """쇼핑라이브 계열 페이지 (live-view, note, shopping-live 등 nsl.pincrux.com 전체)."""
+    return str(url or "").startswith("https://nsl.pincrux.com/")
+
+
+def pincrux_disabled_detail(user_id: str, link: str, emit: Callable[[str], None], final_url: str = "") -> DetailResult:
+    where = f" (final={final_url})" if final_url and final_url != link else ""
+    emit(f"{user_id}: skipped pincrux live link (pincrux_live_enabled=false){where} - {link}")
+    return DetailResult(user_id=user_id, url=link, status="skipped", message=PINCRUX_DISABLED_MESSAGE)
+
+
+def count_unconfirmed(details) -> int:
+    return len([x for x in details if x.status == UNCONFIRMED])
+
+
+def count_pincrux_skipped(details) -> int:
+    return len([x for x in details if x.status == "skipped" and x.message == PINCRUX_DISABLED_MESSAGE])
+
+
 def ppomppu_target_url(link: str) -> str:
     try:
         target = (parse_qs(urlparse(link).query).get("target") or [""])[0]
@@ -2504,6 +2543,8 @@ async def visit_campaign_url(page, link: str, session_db, user_id: str, emit: Ca
         return DetailResult(user_id=user_id, url=link, status="skipped", message="excluded reward URL")
     if link.startswith("https://campaign2"):
         return await process_campaign2_link(page, link, session_db, user_id, emit)
+    if not PINCRUX_LIVE_ENABLED and is_pincrux_live_url(link):
+        return pincrux_disabled_detail(user_id, link, emit)
     if link.startswith("https://nsl.pincrux.com/live-view.html"):
         return await process_live_view_link(page, link, user_id, emit)
 
@@ -2522,6 +2563,9 @@ async def visit_campaign_url(page, link: str, session_db, user_id: str, emit: Ca
         emit(f"{user_id}: excluded reward URL - {page.url}")
         record_excluded_reward_source(session_db, excluded_reward_sources, link, page.url)
         return DetailResult(user_id=user_id, url=link, status="skipped", message="excluded reward URL")
+    if not PINCRUX_LIVE_ENABLED and is_pincrux_live_url(page.url):
+        # 네이버페이 브리지 주소 등이 쇼핑라이브로 이동한 경우: 페이지만 열고 시청/클릭은 하지 않는다
+        return pincrux_disabled_detail(user_id, link, emit, page.url)
     emit(f"{user_id}: visited {page.url}")
     if page.url.startswith("https://campaign2"):
         return await process_campaign2_link(page, page.url, session_db, user_id, emit)
@@ -2931,6 +2975,8 @@ async def process_account(
                         result.details.extend(details)
                         result.skipped_url_count += len([x for x in details if x.status in ("skipped", "unavailable", "no_url")])
                         result.visited_url_count = len([x for x in details if x.status not in ("error", "skipped", "unavailable", "no_url", "login_error")])
+                        result.unconfirmed_url_count = count_unconfirmed(details)
+                        result.pincrux_skipped_count = count_pincrux_skipped(details)
                         evaluated = _evaluate_run_points(cookie_dir, account.user_id, before_summary, after_summary, emit)
                         result.estimated_points = evaluated["earned"]
                         result.used_points = evaluated["used"]
@@ -3125,6 +3171,8 @@ async def process_account_manual_link(
                 result.details.extend(details)
                 result.skipped_url_count += len([x for x in details if x.status in ("skipped", "unavailable", "no_url")])
                 result.visited_url_count = len([x for x in details if x.status not in ("error", "skipped", "unavailable", "no_url", "login_error")])
+                result.unconfirmed_url_count = count_unconfirmed(details)
+                result.pincrux_skipped_count = count_pincrux_skipped(details)
                 evaluated = _evaluate_run_points(cookie_dir, account.user_id, before_summary, after_summary, emit)
                 result.estimated_points = evaluated["earned"]
                 result.used_points = evaluated["used"]

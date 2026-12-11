@@ -146,6 +146,7 @@ pip install -r requirements.txt     # 의존성이 바뀌었을 때만
 | browser_channel | 사용할 브라우저. 비우면 Playwright 내장 Chromium, `"chrome"` 이면 설치된 **실제 Google Chrome**, `"msedge"` 도 가능 |
 | browser_headless | `true`(기본)면 화면 없이 실행, `false`면 화면이 있는 모드 (서버에서는 `xvfb-run` 필요) |
 | browser_args | 브라우저 추가 실행 인자 (리스트 또는 공백으로 구분한 문자열) |
+| pincrux_live_enabled | 쇼핑라이브(`nsl.pincrux.com`) 링크를 처리할지 (기본 **false**: 건너뜀). 자동 브라우저 방문은 적립이 인정되지 않는 경우가 많아, 건너뛰면 링크당 15~25초를 아낍니다. `true` 로 켜면 처리하되, "적립 완료"가 새로 확인되지 않은 방문은 **적립 미확인**으로 따로 세어 로그와 디스코드에 표시합니다 |
 | pincrux_diagnostic | 쇼핑라이브 대기 후 브라우저 환경/영상 재생 상태를 로그에 한 줄 남김 (기본 true) |
 | pincrux_click | 쇼핑라이브(`live-view`)에서 페이지 준비 후 **마우스로 한 번 클릭**할지 (기본 true) |
 | pincrux_wait_seconds | 클릭 후 대기 시간(초). 기본 5. 페이지가 더 긴 시청 시간을 요구하면 그 시간을 따름. 0이면 예전 규칙(요구 시간 + 3초) |
