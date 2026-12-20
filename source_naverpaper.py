@@ -2058,7 +2058,7 @@ def emit_visited(user_id: str, url: str, emit: Callable[[str], None], dwell_seco
     emit(message)
 
 
-async def process_campaign2_link(page, link: str, session_db, user_id: str, emit: Callable[[str], None]):
+async def _process_campaign2_on_page(page, link: str, session_db, user_id: str, emit: Callable[[str], None]):
     try:
         await page.goto(link, wait_until="domcontentloaded", timeout=30000)
     except Exception:
@@ -2103,6 +2103,29 @@ async def process_campaign2_link(page, link: str, session_db, user_id: str, emit
             status = "unavailable"
     await asyncio.sleep(3)
     return DetailResult(user_id=user_id, url=link, status=status, point=0, message=message)
+
+
+# campaign2.naver.com은 모바일 UA를 차단하므로 모바일 환경에서는 데스크톱 브라우저로 우회합니다.
+async def process_campaign2_link(page, link: str, session_db, user_id: str, emit: Callable[[str], None]):
+    ua = await page.evaluate("() => navigator.userAgent")
+    if "Mobile" not in ua and "iPhone" not in ua:
+        return await _process_campaign2_on_page(page, link, session_db, user_id, emit)
+
+    from playwright_stealth import Stealth
+    state = await page.context.storage_state()
+    desktop_context = await page.context.browser.new_context(
+        user_agent=DESKTOP_UA, locale="ko-KR", viewport={"width": 1365, "height": 1000}, storage_state=state
+    )
+    desktop_page = await desktop_context.new_page()
+    await Stealth().apply_stealth_async(desktop_page)
+    emit(f"{user_id}: campaign2 opened with desktop browser (mobile UA is rejected)")
+    try:
+        return await _process_campaign2_on_page(desktop_page, link, session_db, user_id, emit)
+    finally:
+        try:
+            await desktop_context.close()
+        except Exception:
+            pass
 
 
 async def process_live_view_link(page, link: str, user_id: str, emit: Callable[[str], None], seconds: int = 1):
