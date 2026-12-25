@@ -158,6 +158,7 @@ def _summarize(result, cfg):
                 "pay_terms_required": bool(getattr(ar, "pay_terms_required", False)),
                 "unconfirmed_urls": int(getattr(ar, "unconfirmed_url_count", 0) or 0),
                 "pincrux_skipped": int(getattr(ar, "pincrux_skipped_count", 0) or 0),
+                "pincrux_blocked": int(getattr(ar, "pincrux_blocked_count", 0) or 0),
             }
         )
     return {
@@ -170,6 +171,7 @@ def _summarize(result, cfg):
         "used_points": sum(a["used_points"] for a in accounts),
         "unconfirmed_urls": sum(a["unconfirmed_urls"] for a in accounts),
         "pincrux_skipped": sum(a["pincrux_skipped"] for a in accounts),
+        "pincrux_blocked": sum(a["pincrux_blocked"] for a in accounts),
         "accounts": accounts,
     }
 
