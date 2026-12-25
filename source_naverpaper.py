@@ -513,6 +513,7 @@ class AccountResult:
     balance_after: Optional[int] = None  # 실행 직후 확인한 잔액 (믿을 수 있을 때만)
     unconfirmed_url_count: int = 0  # 방문은 했지만 적립 완료가 확인되지 않은 쇼핑라이브 링크 수
     pincrux_skipped_count: int = 0  # pincrux_live_enabled=false 라서 건너뛴 쇼핑라이브 링크 수
+    pincrux_blocked_count: int = 0  # 쇼핑라이브 적립이 차단된 링크 수
 
 
 def cookie_path(cookie_dir: str, nid: str) -> str:
@@ -1299,29 +1300,34 @@ async def pincrux_probe(account: AccountConfig, cookie_dir: str, url: str, rewar
                     has_touch=True,
                     storage_state=cookie_path(cookie_dir, account.user_id),
                 )
-            page = await context.new_page()
-            await Stealth().apply_stealth_async(page)
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            ready_wait = await wait_for_dwell_ready(page)
-            completed_before = await pincrux_completion_text_present(page)
-            env_before = await pincrux_env_report(page)
-            started = time.monotonic()
-            planned = await pincrux_dwell(page, 5, 8, log, "probe")
-            env_after = await pincrux_env_report(page)
-            completed = await pincrux_confirm_completion(page, completed_before, log, "probe")
-            return {
-                "final_host": urlparse(str(page.url)).netloc,
-                "ready_wait": round(ready_wait, 1),
-                "planned": planned,
-                "actual": round(time.monotonic() - started, 1),
-                "completion_text_before": completed_before,
-                "completion_confirmed": completed,
-                "env_before": env_before,
-                "env_after": env_after,
-                "mode": "desktop" if desktop else "mobile",
-                "channel": BROWSER_CHANNEL or "chromium",
-                "headless": BROWSER_HEADLESS,
-            }
+            watcher = PincruxPostbackWatcher(context)
+            try:
+                page = await context.new_page()
+                await Stealth().apply_stealth_async(page)
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                ready_wait = await wait_for_dwell_ready(page)
+                completed_before = await pincrux_completion_text_present(page)
+                env_before = await pincrux_env_report(page)
+                started = time.monotonic()
+                planned = await pincrux_dwell(page, 5, 8, log, "probe")
+                env_after = await pincrux_env_report(page)
+                postback_status = await pincrux_confirm_completion(page, completed_before, log, "probe", watcher=watcher)
+                return {
+                    "final_host": urlparse(str(page.url)).netloc,
+                    "ready_wait": round(ready_wait, 1),
+                    "planned": planned,
+                    "actual": round(time.monotonic() - started, 1),
+                    "completion_text_before": completed_before,
+                    "completion_confirmed": (postback_status == "ok"),
+                    "postback": postback_status,
+                    "env_before": env_before,
+                    "env_after": env_after,
+                    "mode": "desktop" if desktop else "mobile",
+                    "channel": BROWSER_CHANNEL or "chromium",
+                    "headless": BROWSER_HEADLESS,
+                }
+            finally:
+                watcher.close()
         finally:
             await browser.close()
 
@@ -1799,6 +1805,69 @@ PINCRUX_LIVE_ENABLED = True
 
 UNCONFIRMED = "unconfirmed"  # DetailResult.status: 방문했지만 적립 완료를 확인하지 못함 (방문 수에는 포함)
 PINCRUX_DISABLED_MESSAGE = "pincrux live disabled"
+PINCRUX_BLOCKED_MESSAGE = "pincrux account blocked"
+
+
+def parse_pincrux_postback(body: str) -> tuple[str, str]:
+    try:
+        data = json.loads(str(body or ""))
+    except Exception:
+        return "unknown", ""
+    if not isinstance(data, dict):
+        return "unknown", ""
+    status = str(data.get("status") if data.get("status") is not None else "").strip()
+    if status == "00":
+        point = str(data.get("point") if data.get("point") is not None else "").strip()
+        desc = f"point={point}" if point else "ok"
+        return "ok", desc
+    code = str(data.get("code") if data.get("code") is not None else "").strip()
+    msg = str(data.get("msg") if data.get("msg") is not None else "").strip()
+    desc = f"{code}: {msg}".strip(": ")
+    if code == "12" or "blacklist" in msg.lower():
+        return "blocked", desc
+    return "rejected", desc
+
+
+class PincruxPostbackWatcher:
+    def __init__(self, context):
+        self.context = context
+        self._responses = []
+        self._handler = self._on_response
+        self.context.on("response", self._handler)
+
+    def _on_response(self, response):
+        try:
+            url = str(getattr(response, "url", "") or "")
+            parsed = urlparse(url)
+            if parsed.netloc == "nsl.pincrux.com" and "/api/postback.pin" in url:
+                self._responses.append(response)
+        except Exception:
+            pass
+
+    async def result(self, timeout_ms: int = 5000) -> tuple[str, str]:
+        deadline = time.time() + (timeout_ms / 1000)
+        while time.time() < deadline:
+            if self._responses:
+                break
+            await asyncio.sleep(0.2)
+        if not self._responses:
+            return "unknown", ""
+        last_resp = self._responses[-1]
+        try:
+            text = await last_resp.text()
+            return parse_pincrux_postback(text)
+        except Exception:
+            return "unknown", ""
+
+    def reset(self):
+        self._responses.clear()
+
+    def close(self):
+        try:
+            self.context.remove_listener("response", self._handler)
+        except Exception:
+            pass
+
 
 # 브라우저 설정 (모든 브라우저 실행에 적용)
 #   BROWSER_CHANNEL   "" 이면 Playwright 내장 Chromium, "chrome"/"msedge" 면 설치된 실제 브라우저
@@ -1999,14 +2068,21 @@ async def pincrux_completion_text_present(page) -> bool:
     return "\uc801\ub9bd \uc644\ub8cc" in body_text or "\uc801\ub9bd\uc644\ub8cc" in body_text
 
 
-async def pincrux_confirm_completion(page, completed_before: bool, emit: Callable[[str], None], user_id: str) -> bool:
-    """대기 전에는 없던 '적립 완료' 문구가 대기 후에 나타났을 때만 완료로 본다.
-    카운트다운 화면에 문구가 처음부터 들어 있는 경우를 완료로 오인하지 않기 위함이다."""
+async def pincrux_confirm_completion(page, completed_before: bool, emit: Callable[[str], None], user_id: str, watcher: Optional[PincruxPostbackWatcher] = None) -> str:
+    """postback 응답을 우선하여 'ok'/'blocked'/'rejected'/'unconfirmed' 를 판정한다."""
+    if watcher is not None:
+        try:
+            status, desc = await watcher.result()
+            if status != "unknown":
+                emit(f"{user_id}: pincrux postback {status} - {desc}")
+                return status
+        except Exception:
+            pass
     completed = await wait_for_pincrux_reward_completion(page, timeout_ms=5000)
     if completed and completed_before:
         emit(f"{user_id}: pincrux completion text was already on the page before waiting; not counted as a confirmation")
-        return False
-    return completed
+        return "unconfirmed"
+    return "ok" if completed else "unconfirmed"
 
 
 async def wait_for_dwell_ready(page) -> float:
@@ -2129,25 +2205,32 @@ async def process_campaign2_link(page, link: str, session_db, user_id: str, emit
 
 
 async def process_live_view_link(page, link: str, user_id: str, emit: Callable[[str], None], seconds: int = 1):
+    watcher = PincruxPostbackWatcher(page.context)
     try:
-        await page.goto(link, wait_until="domcontentloaded", timeout=30000)
-    except Exception:
-        await campaign_page_diagnostic(page, user_id, "live-view goto timeout/error", emit)
-        raise
-    ready_wait = await wait_for_dwell_ready(page)
-    completed_before = await pincrux_completion_text_present(page)
-    dwell_started_at = time.monotonic()
-    dwell_seconds = await pincrux_dwell(page, seconds, max(1, int(seconds or 1)) + 3, emit, user_id)
-    reward_completed = await pincrux_confirm_completion(page, completed_before, emit, user_id)
-    actual_dwell = time.monotonic() - dwell_started_at
-    emit_visited(user_id, page.url, emit, dwell_seconds=dwell_seconds, actual_dwell=actual_dwell, ready_wait=ready_wait)
-    message = f"live-view watched: {dwell_seconds}s"
-    if reward_completed:
-        message += "; reward completed"
-        return DetailResult(user_id=user_id, url=link, status="visited", message=message)
-    message += "; reward not confirmed"
-    emit(f"{user_id}: pincrux reward not confirmed - {page.url}")
-    return DetailResult(user_id=user_id, url=link, status=UNCONFIRMED, message=message)
+        try:
+            await page.goto(link, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            await campaign_page_diagnostic(page, user_id, "live-view goto timeout/error", emit)
+            raise
+        ready_wait = await wait_for_dwell_ready(page)
+        completed_before = await pincrux_completion_text_present(page)
+        dwell_started_at = time.monotonic()
+        dwell_seconds = await pincrux_dwell(page, seconds, max(1, int(seconds or 1)) + 3, emit, user_id)
+        outcome = await pincrux_confirm_completion(page, completed_before, emit, user_id, watcher=watcher)
+        actual_dwell = time.monotonic() - dwell_started_at
+        emit_visited(user_id, page.url, emit, dwell_seconds=dwell_seconds, actual_dwell=actual_dwell, ready_wait=ready_wait)
+        if outcome == "ok":
+            message = f"live-view watched: {dwell_seconds}s; reward completed"
+            return DetailResult(user_id=user_id, url=link, status="visited", message=message)
+        if outcome == "blocked":
+            message = f"{PINCRUX_BLOCKED_MESSAGE}: live-view blocked"
+            emit(f"{user_id}: pincrux account blocked - {page.url}")
+            return DetailResult(user_id=user_id, url=link, status=UNCONFIRMED, message=message)
+        message = f"live-view watched: {dwell_seconds}s; reward not confirmed"
+        emit(f"{user_id}: pincrux reward not confirmed - {page.url}")
+        return DetailResult(user_id=user_id, url=link, status=UNCONFIRMED, message=message)
+    finally:
+        watcher.close()
 
 
 async def wait_for_campaign2_popup(page, timeout_ms: int = 12000):
@@ -2220,7 +2303,11 @@ async def click_campaign2_point_button_and_dwell(page, dwell_seconds: float, use
 
 async def handle_pincrux_shopping_live(page, link: str, user_id: str, emit: Callable[[str], None]):
     await campaign_page_diagnostic(page, user_id, "pincrux shopping live loaded", emit)
-    short_reward_count, short_confirmed = await handle_pincrux_short_live_cards(page, user_id, emit)
+    short_reward_count, short_confirmed, short_blocked = await handle_pincrux_short_live_cards(page, user_id, emit)
+    if short_blocked:
+        return DetailResult(
+            user_id=user_id, url=link, status=UNCONFIRMED, message=f"{PINCRUX_BLOCKED_MESSAGE}: shopping-live short cards blocked"
+        )
     if short_reward_count > 0:
         status = "visited" if short_confirmed > 0 else UNCONFIRMED
         return DetailResult(
@@ -2291,87 +2378,98 @@ async def extract_pincrux_watch_seconds(page, default_seconds: int = 5) -> int:
     return max(1, int(default_seconds or 5))
 
 
-async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[str], None]) -> tuple[int, int]:
-    """(방문한 카드 수, 적립 완료가 확인된 카드 수)"""
+async def handle_pincrux_short_live_cards(page, user_id: str, emit: Callable[[str], None]) -> tuple[int, int, bool]:
+    """(방문한 카드 수, 적립 완료가 확인된 카드 수, 차단 여부)"""
     await expand_pincrux_live_more(page)
     try:
         rows = await collect_pincrux_short_live_rows(page)
     except Exception:
-        return 0, 0
+        return 0, 0, False
 
     visited = 0
     confirmed = 0
+    blocked = False
     source_url = page.url
-    for row in rows[:40]:
-        href = str(row.get("href") or "")
-        target_id = str(row.get("id") or "")
-        if not href and not target_id:
-            continue
-        seconds = max(1, int(row.get("seconds") or 1))
-        work_page = None
-        try:
-            if href:
-                work_page = await page.context.new_page()
-                await work_page.goto(href, wait_until="domcontentloaded", timeout=30000)
-                active_page = work_page
-            else:
-                before_pages = list(page.context.pages)
-                locator = page.locator(f'[data-naverpaper-short-live-id="{target_id}"]').first
-                if await locator.count() == 0:
-                    continue
-                await locator.click(timeout=5000, force=True)
-                await asyncio.sleep(1)
-                pages = list(page.context.pages)
-                active_page = ([candidate for candidate in pages if candidate not in before_pages] or [page])[-1]
-            try:
-                await active_page.wait_for_load_state("domcontentloaded", timeout=3000)
-            except Exception:
-                pass
-            active_page = await follow_pincrux_note_reward_button(active_page, seconds)
-            if is_excluded_reward_url(active_page.url):
-                emit(f"{user_id}: excluded reward URL - {active_page.url}")
+    watcher = PincruxPostbackWatcher(page.context)
+    try:
+        for row in rows[:40]:
+            href = str(row.get("href") or "")
+            target_id = str(row.get("id") or "")
+            if not href and not target_id:
                 continue
-            ready_wait = await wait_for_dwell_ready(active_page)
-            completed_before = await pincrux_completion_text_present(active_page)
-            dwell_started_at = time.monotonic()
-            dwell_seconds = await pincrux_dwell(active_page, seconds, seconds + 3, emit, user_id)
-            reward_completed = await pincrux_confirm_completion(active_page, completed_before, emit, user_id)
-            actual_dwell = time.monotonic() - dwell_started_at
-            emit_visited(user_id, active_page.url, emit, dwell_seconds=dwell_seconds, actual_dwell=actual_dwell, ready_wait=ready_wait)
-            if reward_completed:
-                emit(f"{user_id}: pincrux reward completed - {active_page.url}")
-                confirmed += 1
-            else:
-                emit(f"{user_id}: pincrux reward not confirmed - {active_page.url}")
-            visited += 1
-            if work_page is None and active_page is not page:
+            seconds = max(1, int(row.get("seconds") or 1))
+            work_page = None
+            watcher.reset()
+            try:
+                if href:
+                    work_page = await page.context.new_page()
+                    await work_page.goto(href, wait_until="domcontentloaded", timeout=30000)
+                    active_page = work_page
+                else:
+                    before_pages = list(page.context.pages)
+                    locator = page.locator(f'[data-naverpaper-short-live-id="{target_id}"]').first
+                    if await locator.count() == 0:
+                        continue
+                    await locator.click(timeout=5000, force=True)
+                    await asyncio.sleep(1)
+                    pages = list(page.context.pages)
+                    active_page = ([candidate for candidate in pages if candidate not in before_pages] or [page])[-1]
                 try:
-                    await active_page.close()
+                    await active_page.wait_for_load_state("domcontentloaded", timeout=3000)
                 except Exception:
                     pass
-                try:
-                    await page.bring_to_front()
-                except Exception:
-                    pass
-            if work_page is None and page.url != source_url:
-                try:
-                    await page.goto(source_url, wait_until="domcontentloaded", timeout=20000)
-                    await expand_pincrux_live_more(page)
-                except Exception:
-                    pass
-        except Exception as e:
-            emit(f"{user_id}: pincrux short live card failed - {e}")
-        finally:
-            if work_page is not None:
-                try:
-                    await work_page.close()
-                except Exception:
-                    pass
-                try:
-                    await page.bring_to_front()
-                except Exception:
-                    pass
-    return visited, confirmed
+                active_page = await follow_pincrux_note_reward_button(active_page, seconds)
+                if is_excluded_reward_url(active_page.url):
+                    emit(f"{user_id}: excluded reward URL - {active_page.url}")
+                    continue
+                ready_wait = await wait_for_dwell_ready(active_page)
+                completed_before = await pincrux_completion_text_present(active_page)
+                dwell_started_at = time.monotonic()
+                dwell_seconds = await pincrux_dwell(active_page, seconds, seconds + 3, emit, user_id)
+                outcome = await pincrux_confirm_completion(active_page, completed_before, emit, user_id, watcher=watcher)
+                actual_dwell = time.monotonic() - dwell_started_at
+                emit_visited(user_id, active_page.url, emit, dwell_seconds=dwell_seconds, actual_dwell=actual_dwell, ready_wait=ready_wait)
+                if outcome == "ok":
+                    emit(f"{user_id}: pincrux reward completed - {active_page.url}")
+                    confirmed += 1
+                elif outcome == "blocked":
+                    emit(f"{user_id}: pincrux account blocked - {active_page.url}")
+                    blocked = True
+                else:
+                    emit(f"{user_id}: pincrux reward not confirmed - {active_page.url}")
+                visited += 1
+                if work_page is None and active_page is not page:
+                    try:
+                        await active_page.close()
+                    except Exception:
+                        pass
+                    try:
+                        await page.bring_to_front()
+                    except Exception:
+                        pass
+                if work_page is None and page.url != source_url:
+                    try:
+                        await page.goto(source_url, wait_until="domcontentloaded", timeout=20000)
+                        await expand_pincrux_live_more(page)
+                    except Exception:
+                        pass
+            except Exception as e:
+                emit(f"{user_id}: pincrux short live card failed - {e}")
+            finally:
+                if work_page is not None:
+                    try:
+                        await work_page.close()
+                    except Exception:
+                        pass
+                    try:
+                        await page.bring_to_front()
+                    except Exception:
+                        pass
+            if blocked:
+                break
+    finally:
+        watcher.close()
+    return visited, confirmed, blocked
 
 
 async def expand_pincrux_live_more(page, max_clicks: int = 5):
@@ -2544,6 +2642,10 @@ def count_unconfirmed(details) -> int:
 
 def count_pincrux_skipped(details) -> int:
     return len([x for x in details if x.status == "skipped" and x.message == PINCRUX_DISABLED_MESSAGE])
+
+
+def count_pincrux_blocked(details) -> int:
+    return len([x for x in details if (getattr(x, "message", "") or "").startswith(PINCRUX_BLOCKED_MESSAGE)])
 
 
 def ppomppu_target_url(link: str) -> str:
@@ -3000,6 +3102,7 @@ async def process_account(
                         result.visited_url_count = len([x for x in details if x.status not in ("error", "skipped", "unavailable", "no_url", "login_error")])
                         result.unconfirmed_url_count = count_unconfirmed(details)
                         result.pincrux_skipped_count = count_pincrux_skipped(details)
+                        result.pincrux_blocked_count = count_pincrux_blocked(details)
                         evaluated = _evaluate_run_points(cookie_dir, account.user_id, before_summary, after_summary, emit)
                         result.estimated_points = evaluated["earned"]
                         result.used_points = evaluated["used"]
@@ -3196,6 +3299,7 @@ async def process_account_manual_link(
                 result.visited_url_count = len([x for x in details if x.status not in ("error", "skipped", "unavailable", "no_url", "login_error")])
                 result.unconfirmed_url_count = count_unconfirmed(details)
                 result.pincrux_skipped_count = count_pincrux_skipped(details)
+                result.pincrux_blocked_count = count_pincrux_blocked(details)
                 evaluated = _evaluate_run_points(cookie_dir, account.user_id, before_summary, after_summary, emit)
                 result.estimated_points = evaluated["earned"]
                 result.used_points = evaluated["used"]

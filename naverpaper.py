@@ -1027,9 +1027,16 @@ def pincrux_notes(result, cfg):
         name = _mask_id(uid) if cfg.get("discord_mask_ids", True) else uid
         unconfirmed = int(getattr(ar, "unconfirmed_url_count", 0) or 0)
         skipped = int(getattr(ar, "pincrux_skipped_count", 0) or 0)
-        if unconfirmed:
+        blocked = int(getattr(ar, "pincrux_blocked_count", 0) or 0)
+        if blocked:
             notes.append(
-                f"[참고] **{name}** 쇼핑라이브 {unconfirmed}건은 방문했지만 적립 완료가 확인되지 않았습니다. "
+                f"[경고] **{name}** 쇼핑라이브 적립이 서버에서 차단(blacklist)되어 있습니다. "
+                "핀크럭스 고객센터에 문의하거나 pincrux_live_enabled 를 false 로 두세요."
+            )
+        unconfirmed_net = unconfirmed - blocked
+        if unconfirmed_net > 0:
+            notes.append(
+                f"[참고] **{name}** 쇼핑라이브 {unconfirmed_net}건은 방문했지만 적립 완료가 확인되지 않았습니다. "
                 "계속되면 config.json 의 pincrux_live_enabled 를 false 로 두어 건너뛰세요."
             )
         if skipped:

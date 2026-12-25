@@ -363,6 +363,121 @@ class PincruxNotesTest(unittest.TestCase):
         nv.apply_engine_settings(fake, {"pincrux_live_enabled": False})
         self.assertEqual(len(calls), 1)
 
+    def test_notes_with_blocked(self):
+        ar = types.SimpleNamespace(user_id="abc123", unconfirmed_url_count=3, pincrux_skipped_count=0, pincrux_blocked_count=1)
+        result = types.SimpleNamespace(account_results=[ar])
+        notes = nv.pincrux_notes(result, {"discord_mask_ids": True})
+        self.assertEqual(len(notes), 2)
+        self.assertIn("차단(blacklist)", notes[0])
+        self.assertIn("2건", notes[1])
+
+    def test_notes_all_blocked(self):
+        ar = types.SimpleNamespace(user_id="abc123", unconfirmed_url_count=2, pincrux_skipped_count=0, pincrux_blocked_count=2)
+        result = types.SimpleNamespace(account_results=[ar])
+        notes = nv.pincrux_notes(result, {"discord_mask_ids": True})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("차단(blacklist)", notes[0])
+
+
+@unittest.skipIf(sp is None, "sqlalchemy/bs4 없음")
+class PincruxPostbackTest(unittest.TestCase):
+    def test_parse_postback_ok(self):
+        self.assertEqual(sp.parse_pincrux_postback('{"status":"00","point":"1"}'), ("ok", "point=1"))
+        self.assertEqual(sp.parse_pincrux_postback('{"status":" 00 "}'), ("ok", "ok"))
+
+    def test_parse_postback_blocked(self):
+        self.assertEqual(
+            sp.parse_pincrux_postback('{"code":"12","msg":"blacklist 처리 되었습니다."}'),
+            ("blocked", "12: blacklist 처리 되었습니다."),
+        )
+        self.assertEqual(
+            sp.parse_pincrux_postback('{"code":"99","msg":"User is in BlackList"}'),
+            ("blocked", "99: User is in BlackList"),
+        )
+
+    def test_parse_postback_rejected(self):
+        self.assertEqual(
+            sp.parse_pincrux_postback('{"code":"03","msg":"캠페인 정보가 올바르지 않습니다."}'),
+            ("rejected", "03: 캠페인 정보가 올바르지 않습니다."),
+        )
+
+    def test_parse_postback_unknown(self):
+        self.assertEqual(sp.parse_pincrux_postback(""), ("unknown", ""))
+        self.assertEqual(sp.parse_pincrux_postback("invalid json"), ("unknown", ""))
+        self.assertEqual(sp.parse_pincrux_postback("[]"), ("unknown", ""))
+
+    def test_watcher_url_filter(self):
+        listeners = {}
+        fake_context = types.SimpleNamespace(
+            on=lambda event, fn: listeners.setdefault(event, []).append(fn),
+            remove_listener=lambda event, fn: listeners[event].remove(fn),
+        )
+        watcher = sp.PincruxPostbackWatcher(fake_context)
+        try:
+            handler = listeners["response"][0]
+            handler(types.SimpleNamespace(url="https://nsl.pincrux.com/api/postback.pin"))
+            handler(types.SimpleNamespace(url="https://other.com/api/postback.pin"))
+            handler(types.SimpleNamespace(url="https://nsl.pincrux.com/other.html"))
+            self.assertEqual(len(watcher._responses), 1)
+            self.assertEqual(watcher._responses[0].url, "https://nsl.pincrux.com/api/postback.pin")
+        finally:
+            watcher.close()
+
+    def test_short_live_stops_on_blocked(self):
+        import asyncio
+
+        rows = [
+            {"href": "https://nsl.pincrux.com/note.html?bno=1", "seconds": 1},
+            {"href": "https://nsl.pincrux.com/note.html?bno=2", "seconds": 1},
+        ]
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = []
+
+            def on(self, *_args, **_kwargs):
+                pass
+
+            def remove_listener(self, *_args, **_kwargs):
+                pass
+
+            async def new_page(self):
+                page = FakePage()
+                self.pages.append(page)
+                return page
+
+        class FakePage:
+            def __init__(self):
+                self.context = FakeContext()
+                self.url = "https://nsl.pincrux.com/shopping-live"
+
+            async def goto(self, *_args, **_kwargs):
+                pass
+
+            async def wait_for_load_state(self, *_args, **_kwargs):
+                pass
+
+            async def bring_to_front(self):
+                pass
+
+            async def close(self):
+                pass
+
+        page = FakePage()
+
+        with mock.patch.object(sp, "expand_pincrux_live_more", mock.AsyncMock()), \
+             mock.patch.object(sp, "collect_pincrux_short_live_rows", mock.AsyncMock(return_value=rows)), \
+             mock.patch.object(sp, "follow_pincrux_note_reward_button", mock.AsyncMock(side_effect=lambda p, s: p)), \
+             mock.patch.object(sp, "wait_for_dwell_ready", mock.AsyncMock(return_value=0.0)), \
+             mock.patch.object(sp, "pincrux_completion_text_present", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(sp, "pincrux_dwell", mock.AsyncMock(return_value=1.0)), \
+             mock.patch.object(sp, "pincrux_confirm_completion", mock.AsyncMock(return_value="blocked")):
+            visited, confirmed, blocked = asyncio.run(sp.handle_pincrux_short_live_cards(page, "u", lambda _m: None))
+
+        self.assertEqual(visited, 1)
+        self.assertEqual(confirmed, 0)
+        self.assertTrue(blocked)
+
 
 if __name__ == "__main__":
     unittest.main()
